@@ -7,6 +7,8 @@ import logging
 import uuid
 from time import time
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 from bleak import BleakClient
 from bleak.exc import BleakError
 from bleak_retry_connector import establish_connection
@@ -28,6 +30,48 @@ from .const import (
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# --- Yeelock Pro -----------------------------
+# The BLE frame is always 20 bytes: a signed prefix followed by a signature.
+# Which signature scheme is used ("identy") is derived from the ble_sign_key
+# length and, for 16-char keys, the lock model:
+#   identy 0  16-char key, legacy model      -> HMAC-SHA1
+#   identy 2  16-char key, new model         -> AES-128-ECB (key + 8 zero bytes)
+#   identy 1  48-char key (8 end-time + 40)  -> HMAC-SHA1 over trailing 40 hex
+#   identy 3  40-char key (8 end-time + 32)  -> AES-128-ECB over trailing 32 hex
+# For identy 1/3 the first 8 hex chars of the key are a grant-expiry timestamp
+# that is embedded into the frame (bytes 6..10).
+_AES_PAD_CONST = "EAAgtKbFHAwwnbHS"
+_NEW_MODELS = {"ZWT01YSB", "ZNGS09YSB", "ZNGS09YSBHW", "ZNGS18YSB"}
+_ZNGS_SERIES = {"ZNGS09YSB", "ZNGS09YSBHW", "ZNGS18YSB"}
+
+
+def _varint(value: int) -> list[int]:
+    """Big-endian base-128 varint, matching the mini-program's h()."""
+    if value == 0:
+        return [0]
+    out: list[int] = []
+    first = True
+    v = value
+    while v != 0:
+        byte = v & 0x7F
+        if not first:
+            byte |= 0x80
+        v >>= 7
+        out.append(byte)
+        first = False
+    return out[::-1]
+
+
+def _str_to_hex_charcode(text: str) -> str:
+    """charCodeAt().toString(16) per char, no zero-padding (matches app)."""
+    return "".join(format(ord(c), "x") for c in text)
+
+
+def _aes_ecb_encrypt(key: bytes, plaintext: bytes) -> bytes:
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return encryptor.update(plaintext) + encryptor.finalize()
+
 
 
 class YeelockDeviceEntity:
@@ -83,6 +127,15 @@ class Yeelock:
             DEFAULT_AUTO_UNLOCK_LOW_BATTERY_THRESHOLD,
         )
         self._auto_unlock_triggered = False
+        # --- adaptive signing-scheme selection ---
+        # For 16-char keys we cannot tell identy 0 (HMAC-SHA1) from identy 2
+        # (AES-ECB) by key length alone, and the cloud's model string does not
+        # always match the mini-program's model list. So we try one, and if the
+        # lock answers 0xFF (signature rejected) we retry once with the other
+        # and remember whichever works.
+        self._identy_confirmed: int | None = None
+        self._identy_try_index = 0
+        self._last_request: tuple | None = None
 
     async def disconnect(self):
         """Disconnect from the device."""
@@ -132,6 +185,10 @@ class Yeelock:
         new_state = None
         first_byte = value[0]
 
+        # Anything other than a signature rejection means the scheme worked.
+        if first_byte != 0xFF:
+            self._note_identy_worked()
+
         # Lock change successes
         # Unlocking
         if first_byte == 0x2:
@@ -140,6 +197,7 @@ class Yeelock:
         # Unlocked
         elif first_byte == 0x3:
             new_state = "unlocked"
+            await self._query_battery_after_transaction()
 
         # Locking
         elif first_byte == 0x4:
@@ -148,11 +206,20 @@ class Yeelock:
         # Locked
         elif first_byte == 0x5:
             new_state = "locked"
+            await self._query_battery_after_transaction()
 
         # Lock change failures
         # Invalid signing key
         elif first_byte == 0xFF:
-            _LOGGER.error("Invalid signing key")
+            if await self._retry_with_next_identy():
+                # A retry is in flight; don't report failure yet.
+                return
+            _LOGGER.error(
+                "Invalid signing key (model=%r, key_len=%s, identy=%s)",
+                self.model,
+                len(self.key),
+                self._current_identy(),
+            )
             new_state = "jammed"
 
         # Time needs to be synced
@@ -190,54 +257,157 @@ class Yeelock:
             if self._lock is not None:
                 await self._lock._update_lock_state(new_state)
 
-    def _encrypt_command(
-        self, command: int, admin_identification_mode: int, payload: bytes = b""
-    ) -> bytes:
-        """Encrypt a command packet.
+    def _identy_candidates(self) -> list[int]:
+        """Signing schemes worth trying, best guess first.
 
-        The protocol frames are 20 bytes long and include:
-        command + admin mode + timestamp + optional payload + HMAC-SHA1 fragment.
+        Key length pins the scheme except for 16-char keys, where both the
+        legacy HMAC (identy 0) and the newer AES (identy 2) are possible; the
+        model string only reorders the guesses, it is not authoritative.
         """
-        key = bytearray.fromhex(self.key)
+        length = len(self.key)
+        if length == 16:
+            return [2, 0] if self.model in _NEW_MODELS else [0, 2]
+        if length == 48:
+            return [1]
+        if length == 40:
+            return [3]
+        raise ValueError(
+            f"Unexpected ble_sign_key length {length} (model {self.model!r})"
+        )
+
+    def _current_identy(self) -> int:
+        """The signing scheme to use for the next frame."""
+        if self._identy_confirmed is not None:
+            return self._identy_confirmed
+        candidates = self._identy_candidates()
+        index = min(self._identy_try_index, len(candidates) - 1)
+        return candidates[index]
+
+    def _has_untried_identy(self) -> bool:
+        """True when another signing scheme is still worth trying."""
+        if self._identy_confirmed is not None:
+            return False
+        return self._identy_try_index + 1 < len(self._identy_candidates())
+
+    def _key_material(self, identy: int) -> tuple[str, int | None]:
+        """Split ble_sign_key into (key_hex, grant_expiry) for this scheme."""
+        if identy in (0, 2):
+            return self.key, None
+        return self.key[8:], int(self.key[:8], 16)
+
+    def _build_frame(
+        self, command: int, unlock_option: int | None = None, authlock_dur: int = 0
+    ) -> bytes:
+        """Build a signed 20-byte command frame for any supported model.
+
+        command is the opcode (0x01 lock/unlock, 0x06 battery, 0x08 time sync).
+        unlock_option is the lock/unlock mode byte (0 unlock+lock, 1 unlock,
+        2 lock); pass None for non-transactional commands.
+        """
+        identy = self._current_identy()
+        key_hex, bzend_time = self._key_material(identy)
         timestamp = int(time())
 
-        message = (
-            command.to_bytes(1, "big")
-            + admin_identification_mode.to_bytes(1, "big")
-            + timestamp.to_bytes(4, "big")
-            + payload
+        buf = bytearray(20)
+        buf[0] = command
+        if identy in (0, 2):
+            buf[1] = 0x40 | identy
+            buf[2:6] = timestamp.to_bytes(4, "big")
+            data_pos = 6
+        else:  # identy 1 or 3 carry a grant-expiry timestamp
+            buf[1] = 0x80 | identy
+            buf[2:6] = timestamp.to_bytes(4, "big")
+            buf[6:10] = int(bzend_time).to_bytes(4, "big")
+            data_pos = 10
+
+        high = (buf[1] >> 4) & 0x0F
+        low = buf[1] & 0x0F
+
+        if command == 0x01 and unlock_option is not None:
+            buf[data_pos] = unlock_option
+            high += 1
+            if self.model in _ZNGS_SERIES:
+                for offset, byte in enumerate(_varint(authlock_dur)):
+                    buf[data_pos + 1 + offset] = byte
+                    high += 1
+            buf[1] = ((high & 0x0F) << 4) | low
+
+        signed_len = high + 2
+        signed_hex = buf[:signed_len].hex()
+
+        if identy in (0, 1):
+            signature = hmac.new(
+                bytes.fromhex(key_hex), bytes.fromhex(signed_hex), hashlib.sha1
+            ).hexdigest()
+        else:  # identy 2 or 3 -> AES-128-ECB, no padding
+            aes_key_hex = key_hex + ("0000000000000000" if identy == 2 else "")
+            pad_hex = _str_to_hex_charcode(_AES_PAD_CONST)
+            block_hex = signed_hex + pad_hex[len(signed_hex):]
+            signature = _aes_ecb_encrypt(
+                bytes.fromhex(aes_key_hex), bytes.fromhex(block_hex)
+            ).hex()
+
+        frame_hex = signed_hex + signature[: 2 * (20 - signed_len)]
+        _LOGGER.debug(
+            "Built frame (identy=%s, model=%r, key_len=%s) opcode=0x%02x: %s",
+            identy,
+            self.model,
+            len(self.key),
+            command,
+            frame_hex,
         )
-        signature_length = 20 - len(message)
-        hmac_result = bytearray.fromhex(
-            hmac.new(key, message, hashlib.sha1).hexdigest()
-        )[:signature_length]
-        return message + hmac_result
+        return bytes.fromhex(frame_hex)
+
+    async def _retry_with_next_identy(self) -> bool:
+        """Switch to the next signing scheme and replay the last command.
+
+        Returns True when a retry was actually issued.
+        """
+        if not self._has_untried_identy() or self._last_request is None:
+            return False
+
+        self._identy_try_index += 1
+        _LOGGER.info(
+            "Signature rejected; retrying with signing scheme identy=%s",
+            self._current_identy(),
+        )
+        request = self._last_request
+        self._last_request = None  # avoid retry loops
+        kind = request[0]
+        if kind == "lock":
+            await self.locker(request[1], _is_retry=True)
+        elif kind == "battery":
+            await self.update_battery(_is_retry=True)
+        elif kind == "time":
+            await self.time_sync(_is_retry=True)
+        return True
+
+    def _note_identy_worked(self) -> None:
+        """Pin the signing scheme once the lock accepts a signature."""
+        if self._identy_confirmed is None:
+            self._identy_confirmed = self._current_identy()
+            _LOGGER.info(
+                "Signing scheme identy=%s accepted by %s",
+                self._identy_confirmed,
+                self.mac,
+            )
 
     def _encrypt(self, unlock_mode):
         """Encrypt lock and unlock command packets."""
-        output_value = self._encrypt_command(
-            command=0x01,
-            admin_identification_mode=0x50,
-            payload=int(unlock_mode, 16).to_bytes(1, "big"),
-        )
-        _LOGGER.debug("Prepared transactional command payload")
-        return output_value
+        return self._build_frame(0x01, unlock_option=int(unlock_mode, 16))
 
     def _encrypt_time(self):
         """Encrypt the time sync command packet."""
-        output_value = self._encrypt_command(command=0x08, admin_identification_mode=0x40)
-        _LOGGER.debug("Prepared time sync command payload")
-        return output_value
+        return self._build_frame(0x08)
 
     def _encrypt_battery(self):
         """Encrypt the battery request command packet."""
-        output_value = self._encrypt_command(command=0x06, admin_identification_mode=0x40)
-        _LOGGER.debug("Prepared battery request command payload")
-        return output_value
+        return self._build_frame(0x06)
 
-    async def locker(self, kind) -> None:
+    async def locker(self, kind, _is_retry: bool = False) -> None:
         """Lock, unlock and quick unlock the device."""
         self._last_action = kind  # Save action before attempting
+        self._last_request = ("lock", kind)
         await self._connect()
         try:
             _LOGGER.debug("Locking")
@@ -247,13 +417,16 @@ class Yeelock:
         except BleakError as error:
             self._connected = False
             _LOGGER.error("BleakError: %s", error)
-        finally:
-            # Refresh battery after lock activity when the battery entity exists.
-            if self._battery_sensor is not None:
-                await self.update_battery()
+        # NOTE: battery is no longer queried here. The official mini-program
+        # only requests it after the lock reports unlockDone/lockDone (see
+        # _handle_data), i.e. once the lock has actually finished moving --
+        # not immediately after the command is written while the lock is
+        # still mid-transaction. Querying here raced a second signed frame
+        # against the in-flight unlock/lock handshake.
 
-    async def time_sync(self) -> None:
+    async def time_sync(self, _is_retry: bool = False) -> None:
         """Time sync and retry."""
+        self._last_request = ("time",)
         await self._connect()
         try:
             # Sync the time
@@ -265,8 +438,25 @@ class Yeelock:
             self._connected = False
             _LOGGER.error("BleakError: %s", error)
 
-    async def update_battery(self) -> None:
+    async def _query_battery_after_transaction(self) -> None:
+        """Request battery level once a lock/unlock transaction has finished.
+
+        Mirrors the official mini-program, which only issues the battery
+        query after receiving unlockDone/lockDone (opcodes 0x3 / 0x5) --
+        never while the lock/unlock handshake is still in flight.
+        """
+        if self._battery_sensor is None:
+            return
+        try:
+            await self.update_battery()
+        except BleakError as error:
+            # Don't let a battery-query failure mask the lock state change
+            # that was just successfully processed.
+            _LOGGER.warning("Post-transaction battery query failed: %s", error)
+
+    async def update_battery(self, _is_retry: bool = False) -> None:
         """Request battery level from the lock over BLE."""
+        self._last_request = ("battery",)
         try:
             await self._connect()
             _LOGGER.debug("Requesting battery level")
